@@ -34,9 +34,13 @@
  */
 import { FrameworkResolver, ResolutionContext, ResolvedRef, UnresolvedRef } from '../types';
 import type { Node } from '../../types';
+import { resolveMethodOnType, swiftCallReceiverType, inferLocalReceiverType, objcMemberReceiverType, swiftParameters } from '../name-matcher';
 import {
   swiftBaseNamesForObjcSelector,
   isObjcExposed,
+  detectExplicitObjcName,
+  objcSelectorForSwiftMethod,
+  objcSelectorForSwiftInit,
 } from '../swift-objc-bridge';
 
 /**
@@ -155,20 +159,25 @@ const SOURCE_PROBE_LINES = 3;
  * an empty string if the source can't be read.
  */
 function declarationSourceWindow(node: Node, context: ResolutionContext): string {
-  const content = context.readFile(node.filePath);
-  if (!content) return '';
-  const lines = content.split(/\r?\n/);
-  const startIdx = Math.max(0, node.startLine - 1 - SOURCE_PROBE_LINES);
-  const endIdx = Math.min(lines.length, node.startLine);
-  return lines.slice(startIdx, endIdx).join('\n');
+  const lines = context.getFileLines?.(node.filePath) ?? context.readFile(node.filePath)?.split(/\r?\n/);
+  if (!lines) return '';
+  const start = Math.max(0, node.startLine - 1);
+  let first = start;
+  // 只吸收紧邻的属性行，不把上一个方法的 @objc 名称带入当前声明。
+  while (first > 0 && first > start - SOURCE_PROBE_LINES) {
+    const line = lines[first - 1]!.trim();
+    if (line && (!line.startsWith('@') || /\b(?:func|init|class|struct|enum)\b|[{}]/.test(line))) break;
+    first--;
+  }
+  const text = lines.slice(first, Math.min(lines.length, node.endLine, start + 12)).join('\n');
+  const body = text.indexOf('{');
+  return body < 0 ? text : text.slice(0, body);
 }
 
 /**
  * Try to resolve a Swift caller's bare reference to an ObjC implementation.
  *
- * Strategy: look up the ObjC reverse-bridge map for nodes whose Swift base
- * name would match. Return the first match (matches the existing
- * single-target resolution contract).
+ * 从桥接名称候选中按接收者类型筛选；只有唯一目标时才建立调用边。
  */
 function resolveSwiftCallToObjc(
   ref: UnresolvedRef,
@@ -184,13 +193,25 @@ function resolveSwiftCallToObjc(
   const candidates = map.get(rawName);
   if (!candidates || candidates.length === 0) return null;
 
-  // Prefer ObjC methods whose corresponding Swift declaration isn't itself
-  // present (so we don't wrongly redirect a Swift call to ObjC when a Swift
-  // method of the same name is the real target — that's the in-language case
-  // and should already be resolved by the name-matcher). Since this resolver
-  // runs AFTER exact-match, any matching Swift node would already have won;
-  // so a candidate reaching us is a legitimate cross-language hit.
-  const target = candidates[0];
+  // 桥接名称只提供候选，接收者类型决定候选是否属于当前调用。
+  let target: Node | undefined;
+  if (ref.referenceName.includes('.')) {
+    const receiverType = swiftCallReceiverType(ref, context);
+    if (!receiverType) return null;
+    // 先在接收者及其继承类型上找 selector，不能把别的类的桥接名称当作候选。
+    const matches = new Map<string, Node>();
+    for (const selector of new Set(candidates.map(n => n.name))) {
+      const hit = resolveMethodOnType(receiverType, selector, { ...ref, language: 'objc' }, context, 0.6, 'framework');
+      const node = hit && candidates.find(n => n.id === hit.targetNodeId);
+      if (node) matches.set(node.id, node);
+    }
+    if (matches.size !== 1) return null;
+    target = [...matches.values()][0];
+  } else {
+    // 旧提取器的裸名称没有接收者；多个候选时不能依赖索引顺序。
+    if (candidates.length !== 1) return null;
+    target = candidates[0];
+  }
   if (!target) return null;
   return {
     original: ref,
@@ -200,15 +221,41 @@ function resolveSwiftCallToObjc(
   };
 }
 
+const swiftSelectorMaps = new WeakMap<ResolutionContext, Map<string, Node[]>>();
+
+/** 使用声明的完整导出 selector，包括显式 @objc 名称；默认参数不缩短 ObjC selector。 */
+function swiftExportedSelectors(context: ResolutionContext): Map<string, Node[]> {
+  const cached = swiftSelectorMaps.get(context);
+  if (cached) return cached;
+  const map = new Map<string, Node[]>();
+  const methods = context.getNodesByKind('method').filter(n => n.language === 'swift')
+    .sort((a, b) => a.filePath.localeCompare(b.filePath));
+  for (const node of methods) {
+    const source = declarationSourceWindow(node, context);
+    if (!isObjcExposed(source)) continue;
+    const explicit = detectExplicitObjcName(source);
+    const params = swiftParameters(node.id, node.name, context);
+    if (!explicit && !params) continue;
+    const names = (params ?? []).map(p => /^\s*(?:@\w+(?:\([^)]*\))?\s+)*([A-Za-z_]\w*)(?:\s+([A-Za-z_]\w*))?\s*:/.exec(p));
+    if (!explicit && names.some(n => !n)) continue;
+    const labels = names.map(n => n?.[1] === '_' ? null : n?.[1] ?? null);
+    const selector = node.name === 'init'
+      ? objcSelectorForSwiftInit(labels, names.map(n => n?.[2] ?? n?.[1] ?? ''), explicit)
+      : objcSelectorForSwiftMethod(node.name, labels, explicit);
+    if (!selector) continue;
+    const list = map.get(selector) ?? [];
+    list.push(node); map.set(selector, list);
+  }
+  swiftSelectorMaps.set(context, map);
+  return map;
+}
+
 /**
  * Try to resolve an ObjC caller's selector reference to a Swift `@objc`
  * implementation.
  *
- * Strategy: derive candidate Swift base names from the selector via
- * `swiftBaseNamesForObjcSelector`. For each, look up Swift methods named
- * that and verify with a source-window check that the declaration is
- * `@objc`-exposed (filters out false matches where a Swift function
- * happens to share the name but isn't bridged).
+ * 按 Swift 声明的完整导出 selector 查找，再核对接收者、继承和类/实例方法。
+ * 多个合法候选仍不能唯一确定时，保留未解析。
  */
 function resolveObjcCallToSwift(
   ref: UnresolvedRef,
@@ -225,23 +272,42 @@ function resolveObjcCallToSwift(
   // Bridge math only applies to selector-shape names (contain `:`).
   if (!rawSelector.includes(':')) return null;
 
-  const candidates = swiftBaseNamesForObjcSelector(rawSelector);
-  for (const candidate of candidates) {
-    const matches = context
-      .getNodesByName(candidate)
-      .filter((n) => n.language === 'swift' && (n.kind === 'method' || n.kind === 'function'));
-    for (const match of matches) {
-      const window = declarationSourceWindow(match, context);
-      if (isObjcExposed(window)) {
-        return {
-          original: ref,
-          targetNodeId: match.id,
-          confidence: 0.6,
-          resolvedBy: 'framework',
-        };
-      }
+  const candidates = swiftExportedSelectors(context).get(rawSelector) ?? [];
+  if (candidates.length === 0) return null;
+  const dot = ref.referenceName.lastIndexOf('.');
+  const receiver = dot < 0 ? null : ref.referenceName.slice(0, dot);
+  let type: string | null = null;
+  let classCall: boolean | undefined;
+  if (receiver) {
+    type = inferLocalReceiverType(receiver, ref, context) ?? objcMemberReceiverType(receiver, ref, context);
+    if (type) classCall = false;
+    else if (/^[A-Z]\w*$/.test(receiver)) { type = receiver; classCall = true; }
+    if (!type) return null;
+  } else {
+    const caller = context.getNodeById?.(ref.fromNodeId);
+    if (caller) {
+      type = caller.qualifiedName.slice(0, caller.qualifiedName.lastIndexOf('::')) || null;
+      classCall = caller.isStatic;
     }
   }
+  const owners = new Set<string>();
+  if (type) {
+    const pending = [type];
+    while (pending.length && owners.size < 64) {
+      const next = pending.pop()!;
+      if (owners.has(next)) continue;
+      owners.add(next);
+      for (const language of ['swift', 'objc'] as const) pending.push(...(context.getSupertypes?.(next, language) ?? []));
+    }
+  }
+  const matches = candidates.filter(n => {
+    if (type && !owners.has(n.qualifiedName.slice(0, n.qualifiedName.lastIndexOf('::')))) return false;
+    const isClass = n.isStatic === true || /\b(?:class|static)\s+func\b/.test(declarationSourceWindow(n, context));
+    return classCall === undefined || classCall === isClass;
+  });
+  if (matches.length === 1) return {
+    original: ref, targetNodeId: matches[0]!.id, confidence: 0.6, resolvedBy: 'framework',
+  };
   return null;
 }
 

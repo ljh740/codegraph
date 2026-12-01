@@ -17,6 +17,7 @@ function makeContext(nodes: Node[], fileContents: Record<string, string> = {}): 
   }
   const allFiles = new Set(nodes.map((n) => n.filePath));
   return {
+    getNodeById: (id) => nodes.find(n => n.id === id),
     getNodesInFile: (fp) => nodes.filter((n) => n.filePath === fp),
     getNodesByName: (name) => byName.get(name) ?? [],
     getNodesByQualifiedName: () => { throw new Error('not used'); },
@@ -154,7 +155,7 @@ describe('swiftObjcBridgeResolver integration', () => {
       const swiftTarget = method('animate', 'swift', 'Chart.swift', 10);
       const ctx = makeContext([swiftTarget], {
         'Chart.swift':
-          '\n'.repeat(8) +
+          '\n'.repeat(9) +
           '@objc open func animate(xAxisDuration: Double, yAxisDuration: Double) {}\n',
       });
       const result = swiftObjcBridgeResolver.resolve(
@@ -170,7 +171,7 @@ describe('swiftObjcBridgeResolver integration', () => {
       const ctx = makeContext([swiftTarget], {
         // Plain `func` without @objc — bridge correctly skips it
         'Chart.swift':
-          '\n'.repeat(8) +
+          '\n'.repeat(9) +
           'func animate(xAxisDuration: Double, yAxisDuration: Double) {}\n',
       });
       const result = swiftObjcBridgeResolver.resolve(
@@ -184,7 +185,7 @@ describe('swiftObjcBridgeResolver integration', () => {
       const swiftTarget = method('init', 'swift', 'MyClass.swift', 10);
       const ctx = makeContext([swiftTarget], {
         'MyClass.swift':
-          '\n'.repeat(8) + '@objc init(name: String, age: Int) {}\n',
+          '\n'.repeat(9) + '@objc init(name: String, age: Int) {}\n',
       });
       const result = swiftObjcBridgeResolver.resolve(
         ref('initWithName:age:', 'objc', 'Caller.m'),

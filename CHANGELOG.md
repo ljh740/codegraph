@@ -16,6 +16,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Swift and Objective-C projects can opt into compiler-generated SDK symbol graphs to follow external superclass relationships without maintaining a type list.
 
+### Fixes
+
+- Swift and Objective-C references now respect more receiver, selector, parameter-label and local-value boundaries instead of linking unrelated same-named methods.
+- Generated Objective-C headers remain detectable after long compatibility preambles, and Apple symbol extraction only attempts modules supplied by the SDK.
 
 ## [1.6.4] - 2026-11-20
 

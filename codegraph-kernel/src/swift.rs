@@ -1118,7 +1118,7 @@ impl<'t> Walker<'t> {
                 });
                 if let Some(r) = recv_ident {
                     let receiver_name = self.text(r);
-                    if matches!(receiver_name, "self" | "this" | "cls" | "super") {
+                    if matches!(receiver_name, "self" | "Self" | "this" | "cls" | "super") {
                         callee_name = method_name.to_string();
                     } else {
                         callee_name = format!("{receiver_name}.{method_name}");
@@ -1150,6 +1150,10 @@ impl<'t> Walker<'t> {
                     // keep it for the resolver (tree-sitter.ts SWIFT_TYPE_PATH_RECEIVER),
                     // without a prefix operator on its head (`!Settings.Defaults.isOn()`).
                     callee_name = format!("{path}.{method_name}");
+                } else if let Some(r) = receiver.filter(|r| r.kind() == "navigation_expression")
+                    .filter(|r| unwrapped_text(*r, self.src).as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())) {
+                    // 保留属性链，交给关系解析器依据声明类型匹配。
+                    callee_name = format!("{}.{method_name}", strip_js_ws(unwrapped_text(r, self.src)));
                 } else {
                     // self_expression / super_expression / instance nav /
                     // postfix / multi_line_string_literal → bare method name.
@@ -1518,7 +1522,7 @@ impl<'t> Walker<'t> {
         if cands.is_empty() || util::is_generated_file(self.file_path) {
             return;
         }
-        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut seen = HashSet::new();
         for c in cands {
             if !c.name.starts_with("this.")
                 && !c.name.contains("::")
@@ -1527,7 +1531,7 @@ impl<'t> Walker<'t> {
             {
                 continue;
             }
-            if !seen.insert((self.node_ids[c.from as usize].clone(), c.name.clone())) {
+            if !seen.insert((self.node_ids[c.from as usize].clone(), c.name.clone(), c.line, c.column_byte)) {
                 continue;
             }
             let column = util::col16(self.src, &self.line_starts, c.row, c.column_byte);

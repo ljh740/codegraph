@@ -13,6 +13,7 @@ import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { isJsSuperCallSite } from './js-super-calls';
 import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
 import { SWIFT_TYPE_PATH_CALL, resolveSwiftTypePathCall } from './swift-type-visibility';
+import { swiftValueBindingShadows, swiftCExportMatches } from './swift-value-bindings';
 import { dartImportPrefixes, dartLibrarySees, dartPrefixSees, dartPrivateVisible, inSameDartLibrary } from './dart-libraries';
 import { isDartLocallyBound } from './dart-local-scope';
 import { breakVbTie, isVbMemberInScope, isVbNestedTypeInScope, isVbTypeQualifiedBy, matchVbTypedCall, preferVbProject, sameVbProject } from './vbnet-receivers';
@@ -9179,7 +9180,7 @@ function objcClassFiles(name: string, ref: UnresolvedRef, context: ResolutionCon
  * shadows an ivar, and a bare name is never a property's: `arcs` in
  * `initWithArcs:` is the parameter. Null when nothing declares it.
  */
-function objcMemberReceiverType(receiver: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
+export function objcMemberReceiverType(receiver: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
   const viaSelf = receiver.startsWith('self.');
   const name = viaSelf ? receiver.slice(5) : receiver;
   if (!/^[A-Za-z_]\w*$/.test(name) || name === 'self' || name === 'super') return null;
@@ -17819,6 +17820,9 @@ export function resolveMethodOnType(
   if (ref.language === 'kotlin' && matches.some((m) => !isKotlinExtensionInScope(m, ref, context))) {
     matches = matches.filter((m) => isKotlinExtensionInScope(m, ref, context));
   }
+  if (ref.language === 'swift' && ref.referenceKind === 'calls') {
+    matches = matches.filter(n => swiftCallLabelsFitMethod(n, ref, context));
+  }
   if (matches.length === 0) {
     // A Ruby value's supertypes are its class's real ones, or none the project has.
     if (ref.language === 'ruby') {
@@ -24787,16 +24791,20 @@ function classMemberType(cls: Node, name: string, context: ResolutionContext): s
   const pattern = cls.language === 'kotlin' || cls.language === 'swift'
     ? new RegExp(`\\b(?:val|var|let)\\s+${r}\\s*:\\s*([A-Z][\\w.]*)`)
     : new RegExp(`(?:^|[\\s(,])([A-Za-z_][\\w.]*)\\s*${TYPE_ARGS}\\??\\s+${r}\\s*(?:[=;,)]|\\{)`);
+  // Swift 成员可由明确的构造表达式提供类型；只读类成员声明，不跨入方法或嵌套类型。
+  const constructor = cls.language === 'swift'
+    ? new RegExp(`\\b(?:let|var)\\s+${r}\\s*=\\s*([A-Z]\\w*(?:\\.[A-Z]\\w*)*)\\s*\\(`)
+    : null;
   let found: string | null = null;
   for (const { text, depth } of classMemberLines(cls, context)) {
     if (!text.includes(name)) continue;
-    const m = pattern.exec(text);
+    const m = pattern.exec(text) ?? constructor?.exec(text) ?? null;
     // Inside parentheses at member depth is a method's parameter list; only
     // the header's (a primary constructor's) declares members.
     const inParens = m !== null && depth === 1 &&
       (text.slice(0, m.index).match(/\(/g)?.length ?? 0) > (text.slice(0, m.index).match(/\)/g)?.length ?? 0);
     if (m && !inParens && !MEMBER_TYPE_NON_TYPES.has(m[1]!)) {
-      found = normalizeInferredTypeName(m[1]!);
+      found = cls.language === 'swift' && m[1] === 'Self' ? cls.name : normalizeInferredTypeName(m[1]!);
       break;
     }
   }
@@ -27400,6 +27408,42 @@ function matchPythonElementCall(ref: UnresolvedRef, context: ResolutionContext):
   return inHand ? { original: ref, targetNodeId: method.id, confidence: 0.7, resolvedBy: 'instance-method', byName: true } : null;
 }
 
+/** Swift 属性链接收者只按声明类型逐段解析，未知类型不回退到同名猜测。 */
+function matchSwiftPropertyPathCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  if (ref.language !== 'swift' || ref.referenceKind !== 'calls' ||
+      !/^[A-Za-z_]\w*(?:[?!]?\.[A-Za-z_]\w*){2,}$/.test(ref.referenceName)) return undefined;
+  const type = swiftCallReceiverType(ref, context);
+  const method = ref.referenceName.split('.').pop()!;
+  return type ? resolveMethodOnType(type, method, ref, context, 0.9, 'instance-method') : null;
+}
+
+/** 共享接收者类型推断，使桥接匹配也遵守属性链的类型边界。 */
+export function swiftCallReceiverType(ref: UnresolvedRef, context: ResolutionContext): string | null {
+  if (ref.language !== 'swift' || !ref.referenceName.includes('.')) return null;
+  const parts = ref.referenceName.replace(/[?!]\./g, '.').split('.');
+  parts.pop();
+  const head = parts.shift()!;
+  let type = /^[A-Z]/.test(head) && head !== 'Self'
+    ? head : inferLocalReceiverType(head, ref, context) ?? inferMemberReceiverType(head, ref, context);
+  if (head === 'Self' || head === 'self') {
+    const caller = context.getNodesInFile(ref.filePath).find(n => n.id === ref.fromNodeId);
+    type = caller?.qualifiedName.split('::').slice(0, -1).join('::') || null;
+  }
+  for (const member of parts) {
+    if (!type) return null;
+    const owners = context.getNodesByName(type.split('::').pop()!).filter(n => n.language === 'swift' &&
+      MEMBER_CLASS_KINDS.has(n.kind) && (n.qualifiedName === type || n.name === type));
+    const found = new Set<string>();
+    for (const owner of owners) {
+      const declared = classMemberType(owner, member, context);
+      if (declared) found.add(declared);
+    }
+    if (found.size !== 1) return null;
+    type = [...found][0]!;
+  }
+  return type;
+}
+
 /**
  * Try to resolve by method name on a class/object. A TS/JS call whose
  * receiver a reader typed in another file, and which the guesses answer
@@ -28019,6 +28063,8 @@ function matchMethodCallOn(
         if (!(typedAt && target?.isStatic) && (!target || !isOtherLanguageConstructor(target, ref.language))) return withTypeFrom(typedMatch, typedFrom);
       }
       if (awaited) return null;
+      // 已知 Swift 类型缺少该方法时不能猜另一个类；SDK 类型的本地 extension 也一样。
+      if (ref.language === 'swift') return null;
       // A C# method the receiver's type lacks is an extension method that
       // takes that type, or none of the project's for a keyword type (#2906).
       if (ref.language === 'csharp') {
@@ -36329,7 +36375,7 @@ function isSwiftFunctionParameter(param: string): boolean {
 /** Per context: a Swift overload's id → its parameters as written; null when they can't be read. */
 const SWIFT_PARAMETERS = new WeakMap<ResolutionContext, Map<string, string[] | null>>();
 
-function swiftParameters(id: string, name: string, context: ResolutionContext): string[] | null {
+export function swiftParameters(id: string, name: string, context: ResolutionContext): string[] | null {
   let memo = SWIFT_PARAMETERS.get(context);
   if (!memo) SWIFT_PARAMETERS.set(context, (memo = new Map()));
   let params = memo.get(id);
@@ -36403,6 +36449,70 @@ function swiftOverloadForClosure(
   };
   const chosen = overloads.filter((id) => takesFunction(id) === closure);
   return chosen.length === 1 ? chosen[0]! : null;
+}
+
+/** 独立 fixture 不是宿主模块；同一 fixture 的多个文件仍可互相引用。 */
+export function isSwiftCandidateVisible(node: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (!isVisibleAcrossFiles(node, ref, context)) return false;
+  const path = node.filePath.replace(/\\/g, '/');
+  const fixture = /(?:^|\/)(?:fixtures?|__fixtures__|testdata)\//i.exec(path);
+  if (!fixture) return true;
+  const end = fixture.index + fixture[0].length;
+  const child = path.indexOf('/', end);
+  const root = path.slice(0, child < 0 ? end : child + 1);
+  return ref.filePath.replace(/\\/g, '/').startsWith(root);
+}
+
+/** 形参的内部名称在函数及其闭包内遮蔽同名成员；显式 self 成员不走此规则。 */
+function swiftParameterShadows(name: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  for (const node of context.getNodesInFile(ref.filePath)) {
+    if (node.language !== 'swift' || (node.kind !== 'method' && node.kind !== 'function') ||
+        node.startLine > ref.line || node.endLine < ref.line) continue;
+    const params = swiftParameters(node.id, node.name, context);
+    if (params?.some(p => {
+      const head = /^\s*(?:@\w+(?:\([^)]*\))?\s+)*([A-Za-z_]\w*)(?:\s+([A-Za-z_]\w*))?\s*:/.exec(p);
+      return (head?.[2] ?? head?.[1]) === name;
+    })) return true;
+  }
+  return false;
+}
+
+/** 所有 Swift 解析分支的最终校验，包括框架、导入、精确匹配和别名转发。 */
+export function gateSwiftResolution(result: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  if (!result) return result;
+  const target = context.getNodeById?.(result.targetNodeId);
+  if (!target || target.language !== 'swift') return result;
+  if (ref.language === 'objc' && target.kind === 'function') {
+    return swiftCExportMatches(target, ref.referenceName, context) ? result : null;
+  }
+  if (ref.language !== 'swift') return result;
+  if (!isSwiftCandidateVisible(target, ref, context)) return null;
+  if ((target.kind === 'function' || target.kind === 'method') && target.name === ref.referenceName &&
+      !isWrittenQualified(ref, context) && (swiftParameterShadows(ref.referenceName, ref, context) || swiftValueBindingShadows(ref, context))) return null;
+  if (ref.referenceKind !== 'calls' || (target.kind !== 'function' && target.kind !== 'method') ||
+      swiftCallLabelsFitMethod(target, ref, context)) return result;
+  // 只在原作用域的同名重载里纠正目标，不能借标签匹配跳到另一个类。
+  const owner = (n: Node): string => n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::')));
+  const alternatives = context.getNodesByName(target.name).filter(n => n.language === 'swift' &&
+    n.kind === target.kind && n.id !== target.id && owner(n) === owner(target) &&
+    isSwiftCandidateVisible(n, ref, context) && isLexicallyReachable(n, ref, context) &&
+    swiftCallLabelsFitMethod(n, ref, context));
+  return alternatives.length === 1 ? { ...result, targetNodeId: alternatives[0]!.id } : null;
+}
+
+/** 已写出的实参标签必须属于候选方法；未写在括号内的尾随闭包交给现有重载解析。 */
+function swiftCallLabelsFitMethod(node: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const args = cppParenListAfter(ref.filePath, ref.line, Math.max(0, ref.column), node.name, context);
+  const params = swiftParameters(node.id, node.name, context);
+  if (args === null || params === null) return true;
+  const labels = args.trim() === '' ? [] : splitCppTopLevel(args).map(a => /^\s*([A-Za-z_]\w*)\s*:(?!:)/.exec(a)?.[1] ?? '_');
+  let next = 0;
+  for (const param of params) {
+    if (next === labels.length) return true;
+    if (swiftLabelsFit([labels[next]!], param)) next++;
+    else if (!swiftLabelsFit([], param)) return false;
+  }
+  return next === labels.length;
 }
 
 /**
@@ -36632,6 +36742,9 @@ function matchReferenceInner(
   if (ref.language === 'swift' && ref.referenceKind === 'calls' && SWIFT_TYPE_PATH_CALL.test(ref.referenceName)) {
     return nmTimed('swiftTypePath', ref, () => resolveSwiftTypePathCall(ref, context));
   }
+
+  const swiftPropertyCall = matchSwiftPropertyPathCall(ref, context);
+  if (swiftPropertyCall !== undefined) return swiftPropertyCall;
 
   // A Dart call through an import prefix (`http.get(…)`) is to what the
   // prefixed import exports, or to nothing: the strategies below would take

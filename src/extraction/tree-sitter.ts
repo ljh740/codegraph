@@ -1326,10 +1326,11 @@ export class TreeSitterExtractor {
     // function that binds the name itself gets one per scope instead (#2596):
     // its first use may be the local, which resolution drops, while a later
     // use in another scope is the package function.
+    // Swift 保留每个使用位置，避免首处局部绑定遮蔽块外合法方法引用。
     const goScopes = this.language === 'go' ? goScopedFnRefScopes(survivors, this.source) : null;
     const seen = new Set<string>();
     for (const c of survivors) {
-      const scope = goScopes?.get(c);
+      const scope = this.language === 'swift' ? `${c.line}:${c.column}` : goScopes?.get(c);
       const key = scope === undefined ? `${c.fromNodeId}|${c.name}` : `${c.fromNodeId}|${c.name}|${scope}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -6363,7 +6364,7 @@ export class TreeSitterExtractor {
             let rustChain: string | null = null;
             if (receiver && (receiver.type === 'identifier' || receiver.type === 'simple_identifier' || receiver.type === 'field_identifier')) {
               const receiverName = getNodeText(receiver, this.source);
-              if (!SKIP_RECEIVERS.has(receiverName)) {
+              if (!SKIP_RECEIVERS.has(receiverName) && !(this.language === 'swift' && receiverName === 'Self')) {
                 calleeName = `${receiverName}.${methodName}`;
               } else {
                 calleeName = methodName;
@@ -6672,6 +6673,11 @@ export class TreeSitterExtractor {
               // Emit nothing: a silent miss, never a wrong edge. Mirrored in
               // the kernel's extract_call (tsjs/extractors.rs).
               return;
+            } else if (this.language === 'swift' && receiver?.type === 'navigation_expression' &&
+              /^[A-Z]/.test(swiftUnwrappedText(receiver, this.source))) {
+              // 保留属性链的接收者，不能把外部对象的方法当作项目内同名方法。
+              const receiverText = swiftUnwrappedText(receiver, this.source).replace(/\s+/g, '');
+              calleeName = `${receiverText}.${methodName}`;
             } else if (this.language === 'python' && receiver) {
               // Any receiver shape the branches above do not claim — attribute
               // chain (`self.data.append`) and subscript (`d[k].append`). The

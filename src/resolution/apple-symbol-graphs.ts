@@ -69,6 +69,39 @@ function run(args: string[]): Promise<string> {
   });
 }
 
+/** Enumerate SDK-provided modules; project imports need their own build search paths. */
+export function discoverSdkModules(sdk: string, swiftDirectories: string[]): Set<string> {
+  const modules = new Set<string>();
+  const frameworks = path.join(sdk, 'System/Library/Frameworks');
+  if (fs.existsSync(frameworks)) {
+    for (const name of fs.readdirSync(frameworks)) {
+      if (name.endsWith('.framework') && fs.existsSync(path.join(frameworks, name, 'Modules'))) {
+        modules.add(name.slice(0, -'.framework'.length));
+      }
+    }
+  }
+  const readMaps = (directory: string): void => {
+    if (!fs.existsSync(directory)) return;
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory()) readMaps(file);
+      else if (entry.name.endsWith('.modulemap')) {
+        for (const match of fs.readFileSync(file, 'utf8').matchAll(/(?:^|\n)\s*(?:explicit\s+)?(?:framework\s+)?module\s+([A-Za-z_][A-Za-z0-9_]*)/g)) {
+          if (match[1]) modules.add(match[1]);
+        }
+      }
+    }
+  };
+  readMaps(path.join(sdk, 'usr/include'));
+  for (const directory of swiftDirectories) {
+    if (!fs.existsSync(directory)) continue;
+    for (const name of fs.readdirSync(directory)) {
+      if (name.endsWith('.swiftmodule')) modules.add(name.slice(0, -'.swiftmodule'.length));
+    }
+  }
+  return modules;
+}
+
 /** 固定 SDK、工具链、target 和模块组成缓存键；失败的提取不进入缓存。 */
 async function extractModules(config: { sdk: string; target: string }, modules: string[]): Promise<string[]> {
   if (process.platform !== 'darwin') throw new Error('SDK extraction requires macOS/Xcode; use symbolGraphs on other platforms');
@@ -76,10 +109,13 @@ async function extractModules(config: { sdk: string; target: string }, modules: 
     run(['--sdk', config.sdk, '--show-sdk-path']), run(['--sdk', config.sdk, '--show-sdk-version']),
     run(['swiftc', '--version']), run(['--find', 'swift-symbolgraph-extract']),
   ]);
+  const available = discoverSdkModules(sdk, [path.join(sdk, 'usr/lib/swift'),
+    path.resolve(path.dirname(extractor), '../lib/swift', config.sdk)]);
   const cacheRoot = path.join(os.tmpdir(), 'codegraph-apple-symbolgraphs');
   fs.mkdirSync(cacheRoot, { recursive: true });
   const files: string[] = [];
   for (const module of modules) {
+    if (!available.has(module)) continue;
     const key = createHash('sha256').update(JSON.stringify([sdk, sdkVersion, compiler, extractor, config.target, module])).digest('hex');
     const destination = path.join(cacheRoot, key);
     const file = path.join(destination, `${module}.symbols.json`);

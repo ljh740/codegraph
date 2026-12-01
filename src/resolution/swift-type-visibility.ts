@@ -28,6 +28,7 @@
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { escapeRegExp } from '../utils';
+import { isSwiftCandidateVisible } from './name-matcher';
 
 const TYPE_KINDS: ReadonlySet<Node['kind']> = new Set<Node['kind']>(['class', 'struct', 'enum', 'interface', 'protocol', 'type_alias']);
 
@@ -99,7 +100,8 @@ const INHERITANCE_CLAUSE = /^(?:class|struct|enum|actor|protocol|extension)\s+[A
  * raw `#"…"#` strings. A keyword, colon or brace written in a comment or in an
  * attribute's message is no part of a declaration's header.
  */
-function blankSwiftCommentsAndStrings(text: string): string {
+// 值绑定分析可保留字符串起点，识别初始化表达式已经开始。
+export function blankSwiftCommentsAndStrings(text: string, preserveStringStart = false): string {
   const out = text.split('');
   const blank = (from: number, to: number): void => {
     for (let k = from; k < to; k++) if (out[k] !== '\n' && out[k] !== '\r') out[k] = ' ';
@@ -142,6 +144,7 @@ function blankSwiftCommentsAndStrings(text: string): string {
     }
     j = text.startsWith(close, j) ? j + close.length : Math.min(j, text.length);
     blank(i, j);
+    if (preserveStringStart) out[i] = '0';
     i = j;
   }
   return out.join('');
@@ -347,7 +350,8 @@ function declarationFor(name: string, written: string, ref: UnresolvedRef, from:
   const path = bare ? null : writtenPath(written, name);
   const scored: Array<{ node: Node; depth: number }> = [];
   for (const node of context.getNodesByName(name)) {
-    if (node.language !== 'swift' || !TYPE_KINDS.has(node.kind) || isSwiftExtension(node, context)) continue;
+    if (node.language !== 'swift' || !TYPE_KINDS.has(node.kind) || isSwiftExtension(node, context) ||
+        !isSwiftCandidateVisible(node, ref, context)) continue;
     if (path !== null) {
       if (fitsPath(node, path, context)) scored.push({ node, depth: 0 });
       continue;
@@ -395,7 +399,7 @@ export function gateSwiftTypeTarget(result: ResolvedRef | null, ref: UnresolvedR
   if (!target || target.language !== 'swift' || !TYPE_KINDS.has(target.kind)) return result;
   const from = context.getNodeById?.(ref.fromNodeId) ?? null;
   const written = writtenName(ref, context);
-  if (!isSwiftExtension(target, context)) {
+  if (!isSwiftExtension(target, context) && isSwiftCandidateVisible(target, ref, context)) {
     if (!written.includes('.')) {
       if (bareScopeDepth(target, from, context) !== null) return result;
     } else {

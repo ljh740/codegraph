@@ -222,6 +222,45 @@ describe.skipIf(!kernelBuilt)('kernel Swift extraction parity', () => {
     expect(on('let n = await loader.load().items()', 'calls')).toEqual(['items', 'loader.load']);
   });
 
+  it('keeps type-rooted property receivers and resolves Self consistently', () => {
+    const source = `import Foundation
+class Owner {
+  static let shared = Owner()
+  func run() {
+    Self.finish()
+    Owner.shared.work()
+    NotificationCenter.default.post(name: Notification.Name("x"), object: nil)
+  }
+  private static func finish() {}
+  func work() {}
+}
+`;
+    assertParity('fixtures/SharedReceiver.swift', source, 5);
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    const refs = tryKernelExtract('fixtures/SharedReceiver.swift', source, 'swift')!.unresolvedReferences;
+    const calls = refs.filter(r => r.referenceKind === 'calls').map(r => r.referenceName);
+    expect(calls).toContain('finish');
+    expect(calls).toContain('Owner.shared.work');
+    expect(calls).toContain('NotificationCenter.default.post');
+    expect(calls).not.toContain('post');
+  });
+
+  it('keeps Swift method values at distinct lexical use sites', () => {
+    const source = `class Owner {
+  func item(_ value: Int) {}
+  func consume(_ value: Any) {}
+  func run() {
+    if true { let item = 1; consume(item) }
+    consume(item)
+  }
+}
+`;
+    assertParity('fixtures/ScopedValues.swift', source, 4);
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    const refs = tryKernelExtract('fixtures/ScopedValues.swift', source, 'swift')!.unresolvedReferences;
+    expect(refs.filter(r => r.referenceKind === 'function_ref' && r.referenceName === 'item').map(r => r.line)).toEqual([5, 6]);
+  });
+
   it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
     // A construct tree-sitter-swift 0.7.4 still errors on: a function type
     // with a `sending` result (Swift 6; swift-nio's EventLoop.swift). The
