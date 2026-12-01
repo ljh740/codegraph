@@ -98,3 +98,65 @@ it('counts literal initializers while keeping comment text out of scope analysis
     expect(edges.map(e => e.line)).toEqual([9]);
   } finally { cg.close(); }
 });
+
+it('makes each guard binding visible to later conditions but not its initializer or else body', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-swift-guard-')); roots.push(root);
+  writeFileSync(join(root, 'App.swift'), `class Owner {
+  func key(_ first: Int, _ second: Int) -> Int? { nil }
+  func record(_ key: Int) -> Int? { nil }
+  func consume(_ value: Any) {}
+  func run() {
+    guard let key = key(1, 2),
+          var record = record(key), check(key, record) else {
+      consume(key)
+      consume(record)
+      return
+    }
+    consume(key)
+    consume(record)
+  }
+  func sibling() { consume(key); consume(record) }
+}`);
+  const cg = await CodeGraph.init(root, { index: true });
+  try {
+    const run = cg.getNodesByName('run').find(n => n.kind === 'method')!;
+    const edges = cg.getOutgoingEdgesFrom([run.id]);
+    for (const [name, line] of [['key', 6], ['record', 7]] as const) {
+      const target = cg.getNodesByName(name).find(n => n.kind === 'method')!;
+      const hits = edges.filter(e => e.target === target.id);
+      expect(hits.filter(e => e.kind === 'calls').map(e => e.line)).toEqual([line]);
+      expect(hits.filter(e => e.kind === 'references').map(e => e.line)).toEqual([name === 'key' ? 8 : 9]);
+      const sibling = cg.getNodesByName('sibling').find(n => n.kind === 'method')!;
+      expect(cg.getOutgoingEdgesFrom([sibling.id], ['references']).some(e => e.target === target.id)).toBe(true);
+    }
+  } finally { cg.close(); }
+});
+
+it('distinguishes standard collection properties from explicit method values and unrelated methods', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-swift-collection-')); roots.push(root);
+  writeFileSync(join(root, 'App.swift'), `extension Collection {
+  func indices(where predicate: (Element) -> Bool) -> [Index] { [] }
+  func read() { consume(indices); consume(self.indices) }
+  func call() { consume(indices(where: { _ in true })) }
+  func methodValue() { consume(indices(where:)) }
+}
+class Other {
+  func indices(where predicate: (Int) -> Bool) -> [Int] { [] }
+  func read() { consume(indices) }
+}
+extension RandomAccessCollection {
+  func inheritedProperty() { consume(indices) }
+}
+`);
+  const cg = await CodeGraph.init(root, { index: true });
+  try {
+    const target = cg.getNodesByName('indices').find(n => n.qualifiedName === 'Collection::indices')!;
+    const edges = cg.getIncomingEdgesTo([target.id], ['calls', 'references']);
+    expect(edges.filter(e => e.line === 3 || e.line === 12)).toEqual([]);
+    expect(edges.some(e => e.line === 4 && e.kind === 'calls')).toBe(true);
+    // 提取器目前把带标签的方法值记为 calls；本门禁必须保留目标，边类型不在本次范围。
+    expect(edges.some(e => e.line === 5 && e.kind === 'calls')).toBe(true);
+    const other = cg.getNodesByName('indices').find(n => n.qualifiedName === 'Other::indices')!;
+    expect(cg.getIncomingEdgesTo([other.id], ['references']).some(e => e.line === 9)).toBe(true);
+  } finally { cg.close(); }
+});

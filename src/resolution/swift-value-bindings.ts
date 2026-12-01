@@ -43,8 +43,45 @@ function modelFor(file: string, context: ResolutionContext): Model {
     if (scope && brace < (offsets[node.endLine] ?? text.length)) scope.type = true;
   }
   const bindings: Binding[] = [];
+  const guards: Array<{ start: number; end: number }> = [];
+  // 条件按顶层逗号分段；括号、下标和闭包内的逗号不结束初始化表达式。
+  for (const guard of text.matchAll(/\bguard\b/g)) {
+    const start = guard.index!;
+    const scope = scopeAt(start);
+    const segments: Array<{ start: number; end: number }> = [];
+    let segmentStart = start + guard[0].length;
+    let depth = 0;
+    let otherwise = -1;
+    for (let i = segmentStart; i < scope.end; i++) {
+      const char = text[i]!;
+      if (depth === 0 && text.startsWith('else', i) && !/\w/.test(text[i - 1] ?? '') && !/\w/.test(text[i + 4] ?? '')) {
+        segments.push({ start: segmentStart, end: i });
+        otherwise = i;
+        break;
+      }
+      if (depth === 0 && char === ',') {
+        segments.push({ start: segmentStart, end: i });
+        segmentStart = i + 1;
+      }
+      if ('([{'.includes(char)) depth++;
+      else if (')]}'.includes(char)) depth--;
+    }
+    if (otherwise < 0) continue;
+    const brace = text.indexOf('{', otherwise + 4);
+    const body = scopes.find(s => s.start === brace);
+    if (!body || text.slice(otherwise + 4, brace).trim()) continue;
+    guards.push({ start, end: otherwise });
+    for (const segment of segments) {
+      const binding = /^\s*(?:let|var)\s+([A-Za-z_]\w*)\b/.exec(text.slice(segment.start, segment.end));
+      if (!binding) continue;
+      const name = binding[1]!;
+      bindings.push({ name, start: segment.end, end: otherwise });
+      bindings.push({ name, start: body.end + 1, end: scope.end });
+    }
+  }
   for (const match of text.matchAll(/\b(?:let|var)\s+([A-Za-z_]\w*)/g)) {
     const pos = match.index!;
+    if (guards.some(g => g.start < pos && pos < g.end)) continue;
     const scope = scopeAt(pos);
     if (scope.type) {
       bindings.push({ name: match[1]!, start: scope.start, end: scope.end });
@@ -55,14 +92,6 @@ function modelFor(file: string, context: ResolutionContext): Model {
       const brace = text.indexOf('{', pos);
       const body = scopes.find(s => s.start === brace);
       if (body) bindings.push({ name: match[1]!, start: body.start, end: body.end });
-      continue;
-    }
-    // guard 的绑定从 else 块结束后生效；初始化表达式不受新绑定遮蔽。
-    if (/\bguard\s*$/.test(prefix)) {
-      const tail = text.slice(pos, scope.end);
-      const otherwise = /\belse\s*\{/.exec(tail);
-      const body = otherwise && scopes.find(s => s.start === pos + otherwise.index + otherwise[0].lastIndexOf('{'));
-      if (body) bindings.push({ name: match[1]!, start: body.end + 1, end: scope.end });
       continue;
     }
     let depth = 0;

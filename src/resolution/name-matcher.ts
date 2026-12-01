@@ -7938,6 +7938,25 @@ const SWIFT_STD_SUPERS: Readonly<Record<string, readonly string[]>> = {
   ClosedRange: ['RandomAccessCollection'],
 };
 
+// 标准协议的值成员不能仅凭同名扩展方法建立方法值边。
+const SWIFT_STD_PROPERTIES: Readonly<Record<string, ReadonlySet<string>>> = {
+  Collection: new Set(['indices', 'startIndex', 'endIndex', 'count', 'isEmpty', 'first']),
+  BidirectionalCollection: new Set(['last']),
+};
+
+function swiftStandardPropertyShadows(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.referenceKind !== 'function_ref') return false;
+  const name = ref.referenceName.replace(/^self\./, '');
+  if (name.includes('.')) return false;
+  const line = context.getFileLines?.(ref.filePath)?.[ref.line - 1] ?? '';
+  const suffix = line.slice(ref.column).replace(new RegExp('^(?:self\\.)?' + escapeRegExp(name)), '');
+  // 显式标签选择方法重载；普通 calls 在入口已排除。
+  if (/^\s*\(\s*[A-Za-z_]\w*\s*:/.test(suffix)) return false;
+  const hierarchy = swiftHierarchyAt(ref, context);
+  return Object.entries(SWIFT_STD_PROPERTIES).some(([type, names]) =>
+    names.has(name) && hierarchy.has(type) && !swiftDeclOf(type, context).projectType);
+}
+
 /** Swift declarations a member hangs off: types, protocols, and extensions (extracted as classes). */
 const SWIFT_TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'struct', 'enum', 'interface']);
 const SWIFT_MEMBER_KINDS: ReadonlySet<string> = new Set(['method', 'property', 'field', 'enum_member']);
@@ -36487,6 +36506,7 @@ export function gateSwiftResolution(result: ResolvedRef | null, ref: UnresolvedR
   }
   if (ref.language !== 'swift') return result;
   if (!isSwiftCandidateVisible(target, ref, context)) return null;
+  if (target.kind === 'method' && swiftStandardPropertyShadows(ref, context)) return null;
   if ((target.kind === 'function' || target.kind === 'method') && target.name === ref.referenceName &&
       !isWrittenQualified(ref, context) && (swiftParameterShadows(ref.referenceName, ref, context) || swiftValueBindingShadows(ref, context))) return null;
   if (ref.referenceKind !== 'calls' || (target.kind !== 'function' && target.kind !== 'method') ||
